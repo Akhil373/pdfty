@@ -30,11 +30,16 @@ type viewer struct {
 	nextID     int
 	imgW, imgH int
 
-	scale, visH float64
-	placeRows   int
-	srcY, maxY  int
-	step        int
+	zoom                   float64
+	scale, visH, visW      float64
+	placeRows, placeCols   int
+	srcY, srcX, maxY, maxX int
+	step                   int
+
+	my, mx int
 }
+
+const margin = 10
 
 func rasterPDF(path string, page int) (*image.RGBA, error) {
 	doc, err := pdf.Open(path)
@@ -46,7 +51,7 @@ func rasterPDF(path string, page int) (*image.RGBA, error) {
 	if err != nil {
 		return nil, err
 	}
-	img, err := p.ImageDPI(300)
+	img, err := p.ImageDPI(150)
 	if err != nil {
 		return nil, err
 	}
@@ -58,21 +63,47 @@ func (v *viewer) measureTerm() {
 	if err != nil {
 		panic(err)
 	}
-	v.cols, v.rows = int(ws.Col), int(ws.Row)
-	v.cellW = float64(ws.Xpixel) / float64(v.cols)
-	v.cellH = float64(ws.Ypixel) / float64(v.rows)
+	v.cellW = float64(ws.Xpixel) / float64(ws.Col)
+	v.cellH = float64(ws.Ypixel) / float64(ws.Row)
+
+	v.mx = int(math.Round(margin / v.cellW))
+	v.my = int(math.Round(margin / v.cellH))
+
+	v.cols = int(ws.Col) - 2*v.mx
+	v.rows = int(ws.Row) - 2*v.my
+}
+
+func (v *viewer) setZoom(z float64) {
+	cx := float64(v.srcX) + v.visW/2
+	cy := float64(v.srcY) + v.visH/2
+	v.zoom = min(max(z, 0.2), 5)
+	v.layout()
+	v.srcX = max(0, min(int(cx-v.visW/2), v.maxX))
+	v.srcY = max(0, min(int(cy-v.visH/2), v.maxY))
 }
 
 func (v *viewer) layout() {
-	v.scale = float64(v.cols) * v.cellW / float64(v.imgW)
-	v.visH = float64(v.rows) * v.cellH / v.scale
-	v.maxY = max(0, v.imgH-int(v.visH))
+	v.scale = v.zoom * float64(v.cols) * v.cellW / float64(v.imgW)
 
-	// imgCols := int(math.Round(float64(v.imgW) * v.scale / v.cellW))
-	// imgRows := int(math.Round(float64(v.imgH) * v.scale / v.cellH))
+	v.visH = float64(v.rows) * v.cellH / v.scale
+	v.placeRows = v.rows
+	if v.visH > float64(v.imgH) {
+		v.visH = float64(v.imgH)
+		v.placeRows = int(math.Round(float64(v.imgH) * v.scale / v.cellH))
+	}
+	v.maxY = max(0, v.imgH-int(v.visH))
+	v.srcY = min(v.srcY, v.maxY)
+
+	v.visW = float64(v.cols) * v.cellW / v.scale
+	v.placeCols = v.cols
+	if v.visW > float64(v.imgW) {
+		v.visW = float64(v.imgW)
+		v.placeCols = int(math.Round(float64(v.imgW) * v.scale / v.cellW))
+	}
+	v.maxX = max(0, v.imgW-int(v.visW))
+	v.srcX = min(v.srcX, v.maxX)
 
 	v.step = int(v.cellH/v.scale) * 3
-	v.srcY = min(v.srcY, v.maxY)
 }
 
 func (v *viewer) loadPage(atBottom bool) {
@@ -120,9 +151,11 @@ func (v *viewer) upload(id int, img *image.RGBA) {
 }
 
 func (v *viewer) draw() {
-	fmt.Fprintf(v.wr, "\x1b[1;1H")
-	fmt.Fprintf(v.wr, "\033_Ga=p,i=%d,p=1,x=0,y=%d,w=%d,h=%d,c=%d,r=%d,C=1,q=2\033\\",
-		v.id, v.srcY, v.imgW, int(v.visH), v.cols, v.placeRows)
+	row := v.my + 1 + (v.rows-v.placeRows)/2
+	col := v.mx + 1 + (v.cols-v.placeCols)/2
+	fmt.Fprintf(v.wr, "\x1b[%d;%dH", row, col)
+	fmt.Fprintf(v.wr, "\033_Ga=p,i=%d,p=1,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d,C=1,q=2\033\\",
+		v.id, v.srcX, v.srcY, int(v.visW), int(v.visH), v.placeCols, v.placeRows)
 	v.wr.Flush()
 }
 
@@ -140,7 +173,12 @@ func main() {
 		panic("Must provide pdf path")
 	}
 	var err error
-	v := &viewer{id: 1, path: os.Args[1], wr: bufio.NewWriterSize(os.Stdout, 1<<20)}
+	v := &viewer{
+		id:   1,
+		path: os.Args[1],
+		wr:   bufio.NewWriterSize(os.Stdout, 1<<20),
+		zoom: 1.0,
+	}
 	v.numPages, err = v.countPages()
 	if err != nil {
 		panic(err)
@@ -213,6 +251,16 @@ func main() {
 					v.loadPage(true)
 				}
 				continue
+			case '+', '=':
+				v.setZoom(v.zoom * 1.1)
+			case '-':
+				v.setZoom(v.zoom / 1.1)
+			case '0':
+				v.setZoom(1.0)
+			case 'H':
+				v.srcX = max(v.srcX-v.step, 0)
+			case 'L':
+				v.srcX = min(v.srcX+v.step, v.maxX)
 			default:
 				continue
 			}
